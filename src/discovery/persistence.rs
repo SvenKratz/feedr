@@ -52,6 +52,14 @@ impl Store {
         let rows = statement.query_map([session], |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
+    pub(crate) fn discovered_session_posts(&self, session: &str) -> Result<Vec<Post>> {
+        let mut statement = self.db.prepare(
+            "SELECT json FROM posts WHERE session_id=?1 AND json_extract(json,'$.discovery') IS NOT NULL",
+        )?;
+        let rows = statement.query_map([session], |row| row.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
     pub fn ingest(&mut self, input: &Input) -> Result<Ingested> {
         ensure!(
             input.text.len() <= 128 * 1024 && input.source.len() <= 4096,
@@ -69,6 +77,7 @@ impl Store {
             .context("Unknown discovery session; use feedr sessions to select one")?;
         let mut posts = self.session_posts(&session.id)?;
         let mut result = Ingested::default();
+        let tx = self.db.transaction()?;
         for locator in extract(&input.text, &config) {
             let resolved = Resource::resolve(
                 ResourceInput {
@@ -97,8 +106,7 @@ impl Store {
                     session.id, session.context.host, resource.target
                 ))
             );
-            let existing: Option<String> = self
-                .db
+            let existing: Option<String> = tx
                 .query_row(
                     "SELECT post_id FROM discovery_mentions WHERE key=?1",
                     [&key],
@@ -113,7 +121,7 @@ impl Store {
                 post.context.host == session.context.host
                     && post.resources.iter().any(|r| r.target == resource.target)
             }) {
-                self.db.execute(
+                tx.execute(
                     "INSERT OR IGNORE INTO discovery_mentions VALUES(?1,?2,?3)",
                     params![key, post.id, input.source],
                 )?;
@@ -122,6 +130,7 @@ impl Store {
             }
             let ready = resource.kind == ResourceKind::Url;
             let post = Post {
+                clipboard: None,
                 id: new_id(),
                 session_id: session.id.clone(),
                 title: resource.name.clone(),
@@ -150,18 +159,19 @@ impl Store {
                     unresolved,
                 }),
             };
-            let tx = self.db.transaction()?;
             Self::write_post(&tx, &post, Some(&format!("discovered:{key}")))?;
             Self::write_activity(&tx, &post.session_id, post.created_at)?;
             tx.execute(
                 "INSERT INTO discovery_mentions VALUES(?1,?2,?3)",
                 params![key, post.id, input.source],
             )?;
-            Self::bump(&tx)?;
-            tx.commit()?;
             result.created.push(post.id.clone());
             posts.push(post);
         }
+        if !result.created.is_empty() {
+            Self::bump(&tx)?;
+        }
+        tx.commit()?;
         result.matched.sort();
         result.matched.dedup();
         Ok(result)

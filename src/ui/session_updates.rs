@@ -55,12 +55,12 @@ impl Updates {
             && !posts.iter().any(|post| {
                 post.session_id == id
                     && post.updated_at > batch.through
-                    && post.resources.iter().any(|resource| {
+                    && post.item_targets().any(|target| {
                         !self.cursors.get(id).is_some_and(|cursor| {
                             cursor
                                 .posts
                                 .get(&post.id)
-                                .is_some_and(|seen| seen.resources.contains(&resource.target))
+                                .is_some_and(|seen| seen.resources.contains(target))
                         })
                     })
             })
@@ -105,15 +105,15 @@ impl Updates {
                     created_at: post.created_at,
                     resources: HashSet::new(),
                 });
-            for resource in &post.resources {
+            for target in post.item_targets() {
                 if (new_post || previous.is_some())
-                    && !previous.is_some_and(|p| p.resources.contains(&resource.target))
+                    && !previous.is_some_and(|p| p.resources.contains(target))
                 {
                     batch
                         .highlighted
-                        .insert((post.id.clone(), resource.target.clone()));
+                        .insert((post.id.clone(), target.to_owned()));
                 }
-                seen.resources.insert(resource.target.clone());
+                seen.resources.insert(target.to_owned());
             }
         }
         cursor.through = Some(cursor.through.unwrap_or_default().max(batch.through));
@@ -146,6 +146,7 @@ mod tests {
 
     fn post(id: &str, at: i64) -> Post {
         Post {
+            clipboard: None,
             id: id.into(),
             session_id: "session".into(),
             title: id.into(),

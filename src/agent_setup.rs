@@ -29,10 +29,7 @@ impl Agent {
         }
     }
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
-        }
+        crate::model::agent_display(self.key(), false)
     }
 }
 

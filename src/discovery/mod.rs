@@ -5,7 +5,7 @@ mod persistence;
 mod watch;
 pub use file_type::FileType;
 pub use parse::{extract, log_messages};
-pub use watch::start;
+pub(crate) use watch::start;
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};

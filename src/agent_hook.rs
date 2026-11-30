@@ -105,6 +105,25 @@ pub fn candidates(message: &str, context: &Context) -> Vec<Resource> {
 }
 
 fn is_shared(client: &Client, resource: &Resource, context: &Context) -> Result<bool> {
+    let modified = fs::metadata(&resource.target)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+    let request = crate::model::SharedResourceQuery {
+        context: context.clone(),
+        target: resource.target.clone(),
+        modified_at: modified,
+    };
+    match client.call_with_timeout(
+        "post.shared",
+        serde_json::to_value(request)?,
+        Duration::from_secs(2),
+    ) {
+        Ok(shared) => return Ok(shared),
+        Err(error) if error.to_string() == "Unknown method post.shared" => (),
+        Err(error) => return Err(error),
+    }
     let query = FeedQuery {
         search: resource.target.clone(),
         limit: 20,
@@ -113,13 +132,8 @@ fn is_shared(client: &Client, resource: &Resource, context: &Context) -> Result<
     let snapshot: Snapshot = client.call_with_timeout(
         "snapshot",
         serde_json::to_value(query)?,
-        Duration::from_millis(400),
+        Duration::from_secs(2),
     )?;
-    let modified = fs::metadata(&resource.target)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64);
     Ok(snapshot.posts.iter().any(|post| {
         post.discovery.is_none()
             && post.context.host == context.host

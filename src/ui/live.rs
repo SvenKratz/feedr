@@ -1,13 +1,12 @@
 //! Service changes and GUI requests independently wake the feed worker.
 use super::{Command, Event, FeedTarget};
 use crate::{
-    broker::Client,
+    broker::{Call, Client},
     model::{FeedQuery, Snapshot},
     store::desktop::{Batch, BatchQuery, ColumnQuery, MAX_COLUMNS},
 };
 use anyhow::{Result, ensure};
 use eframe::egui;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -21,13 +20,9 @@ use std::{
 
 pub(super) const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_millis(200);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-pub(super) struct Cursor {
-    sequence: i64,
-    #[serde(default)]
-    desktop_generation: u64,
-}
+pub(super) use crate::broker::Cursor;
 
 fn watch(
     client: Client,
@@ -35,10 +30,37 @@ fn watch(
     wake: mpsc::Sender<Command>,
     stopping: Arc<AtomicBool>,
 ) {
+    let mut probe_push_at = Instant::now();
     while !stopping.load(Ordering::Relaxed) {
-        match client.call::<Cursor>(
+        if Instant::now() >= probe_push_at
+            && let Ok(mut stream) = client.subscribe_changes()
+        {
+            // Older brokers reply with an error to this request. Retain
+            // bounded long polling for them and reconnect on the watchdog.
+            let mut subscribed = false;
+            while !stopping.load(Ordering::Relaxed) {
+                match stream.next() {
+                    Ok(next) => {
+                        subscribed = true;
+                        if next != cursor {
+                            cursor = next;
+                            if wake.send(Command::Changed(next)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if subscribed {
+                continue;
+            }
+            probe_push_at = Instant::now() + Duration::from_secs(10);
+        }
+        match client.call_with_timeout::<Cursor>(
             "wait",
             json!({"after":cursor.sequence,"desktop_after":cursor.desktop_generation,"timeout_ms":1000}),
+            PROBE_TIMEOUT,
         ) {
             Ok(next) if next != cursor => {
                 cursor = next;
@@ -52,7 +74,6 @@ fn watch(
                 if stopping.load(Ordering::Relaxed) {
                     return;
                 }
-                let _ = client.ensure_running();
                 if wake.send(Command::Refresh).is_err() {
                     return;
                 }
@@ -79,6 +100,7 @@ pub(super) fn run(
     let mut refresh = true;
     let mut refresh_at = Instant::now();
     let mut supports_batch = true;
+    let mut probe_at = Instant::now();
     while !stopping.load(Ordering::Relaxed) {
         for command in pending.take().into_iter().chain(commands.try_iter()) {
             let result = match command {
@@ -86,7 +108,7 @@ pub(super) fn run(
                     refresh |= next != cursor;
                     continue;
                 }
-                Command::Call(method, params) => client.call::<Value>(method, params).map(|_| ()),
+                Command::Call(call) => client.rpc::<Value>(call).map(|_| ()),
                 Command::Query(new_queries) => {
                     queries = new_queries;
                     Ok(())
@@ -95,12 +117,7 @@ pub(super) fn run(
                     supports_batch = true;
                     Ok(())
                 }
-                Command::Update(update) => client
-                    .call::<crate::model::Post>(
-                        "update",
-                        serde_json::to_value(update).unwrap_or_default(),
-                    )
-                    .map(|_| ()),
+                Command::Update(update) => client.update_post(update).map(|_| ()),
             };
             if let Err(error) = result {
                 let _ = events.send(Event::Error(format!("{error:#}")));
@@ -120,6 +137,11 @@ pub(super) fn run(
                     let _ = events.send(Event::FeedStatus(Some(format!(
                         "Feed unavailable: {error:#}"
                     ))));
+                    context.request_repaint();
+                    if Instant::now() >= probe_at {
+                        probe_sessions(&client, &events);
+                        probe_at = Instant::now() + RECONCILE_INTERVAL;
+                    }
                     refresh_at = Instant::now() + RETRY_INTERVAL;
                 }
             }
@@ -135,6 +157,21 @@ pub(super) fn run(
             Ok(command) => pending = Some(command),
             Err(mpsc::RecvTimeoutError::Timeout) => (),
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn probe_sessions(client: &Client, events: &mpsc::Sender<Event>) {
+    // A healthy broker can report agent sessions even while its file index
+    // is warming up. Confirm by reading the store rather than just pinging.
+    match client.call_with_timeout::<Snapshot>("snapshot", json!({"limit":1}), PROBE_TIMEOUT) {
+        Ok(snapshot) => {
+            let _ = events.send(Event::SessionSync(Box::new(snapshot)));
+        }
+        Err(_) => {
+            // ensure_running checks the existing broker before starting one.
+            // An index error alone must never restart a healthy broker.
+            let _ = client.ensure_running();
         }
     }
 }
@@ -160,7 +197,7 @@ fn fetch(
                 })
                 .collect(),
         };
-        match client.call::<Batch>("desktop.snapshot", serde_json::to_value(query)?) {
+        match client.rpc::<Batch>(Call::DesktopSnapshot(query)) {
             Ok(batch) => {
                 ensure!(
                     batch.pages.len() == queries.len(),
@@ -193,28 +230,29 @@ fn fetch(
     } else {
         queries
     };
+    let generation = if *supports_batch {
+        client
+            .call::<Batch>("desktop.snapshot", json!({"filters":{},"columns":[]}))
+            .ok()
+            .map_or(0, |batch| batch.generation)
+    } else {
+        0
+    };
     let mut first = None;
-    let mut failed = None;
     for (target, query) in requests {
-        match client.snapshot(query) {
-            Ok(snapshot) => {
-                first.get_or_insert(snapshot.sequence);
-                events.send(Event::Snapshot(
-                    target.clone(),
-                    query.clone(),
-                    Box::new(snapshot),
-                ))?;
-                context.request_repaint();
-            }
-            Err(error) => failed = Some(error),
-        }
-    }
-    if let Some(error) = failed {
-        return Err(error);
+        // A dead broker must not cost a full timeout for every open column.
+        let snapshot = client.snapshot(query)?;
+        first.get_or_insert(snapshot.sequence);
+        events.send(Event::Snapshot(
+            target.clone(),
+            query.clone(),
+            Box::new(snapshot),
+        ))?;
+        context.request_repaint();
     }
     Ok(Cursor {
         sequence: first.unwrap_or(-1),
-        desktop_generation: 0,
+        desktop_generation: generation,
     })
 }
 

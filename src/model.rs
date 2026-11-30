@@ -3,20 +3,81 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub fn now() -> i64 {
+pub use unix_millis as now;
+
+pub fn unix_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
 }
-pub fn local_host() -> String {
-    hostname::get()
+pub fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
+        .as_secs()
+}
+
+pub(crate) enum AgeFormat {
+    Compact,
+    Sidebar,
+}
+
+pub(crate) fn relative_age(timestamp: i64, current: i64, format: AgeFormat) -> String {
+    let minutes = current.saturating_sub(timestamp).max(0) / 60_000;
+    match (minutes, format) {
+        (0, AgeFormat::Compact) => "Just now".into(),
+        (0, AgeFormat::Sidebar) => "now".into(),
+        (1..60, AgeFormat::Compact) => format!("{minutes}m ago"),
+        (1..60, AgeFormat::Sidebar) => format!("{minutes} min ago"),
+        (60..1440, _) => format!("{}h ago", minutes / 60),
+        _ => format!("{}d ago", minutes / 1440),
+    }
+}
+
+pub fn local_host() -> String {
+    static HOST: OnceLock<String> = OnceLock::new();
+    HOST.get_or_init(|| {
+        hostname::get()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    })
+    .clone()
+}
+pub(crate) fn agent_key(agent: &str) -> String {
+    match agent.trim().to_ascii_lowercase().as_str() {
+        "claude code" | "claude-code" => "claude".into(),
+        "open code" | "open-code" => "opencode".into(),
+        name => name.into(),
+    }
+}
+
+pub(crate) fn agent_display(agent: &str, compact: bool) -> &str {
+    match agent_key(agent).as_str() {
+        "claude" if compact => "Claude",
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        "shell" => "Shell",
+        _ => agent,
+    }
+}
+
+pub(crate) fn canonical_socket(path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return path.into();
+    }
+    path.canonicalize().unwrap_or_else(|_| {
+        path.parent()
+            .zip(path.file_name())
+            .and_then(|(parent, name)| parent.canonicalize().ok().map(|parent| parent.join(name)))
+            .unwrap_or_else(|| path.components().collect())
+    })
 }
 pub fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -72,10 +133,10 @@ impl Context {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
-                context.native_session_id = (context.agent == "Codex")
-                    .then(|| env("CODEX_THREAD_ID"))
-                    .flatten();
             }
+            context.native_session_id = (agent_key(&context.agent) == "codex")
+                .then(|| env("CODEX_THREAD_ID"))
+                .flatten();
         }
         context
     }
@@ -235,13 +296,13 @@ impl Resource {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct PostInput {
+pub struct PostInput<C = Context> {
     pub title: String,
     #[serde(default)]
     pub body: String,
     pub resources: Vec<ResourceInput>,
     #[serde(default)]
-    pub context: Option<Context>,
+    pub context: Option<C>,
     /// Use an ID from feedr.sessions to bind a global MCP client to a session.
     #[serde(default)]
     pub session_id: Option<String>,
@@ -252,6 +313,13 @@ pub struct PostInput {
 }
 fn ready() -> String {
     "ready".into()
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SharedResourceQuery {
+    pub context: Context,
+    pub target: String,
+    pub modified_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -278,6 +346,10 @@ pub struct UpdateInput {
 pub struct Post {
     #[serde(default)]
     pub discovery: Option<crate::discovery::Origin>,
+    // Keep clipboard contents separate from the agent-authored body. Older
+    // versions ignore this field when reading the database after rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<String>,
     pub id: String,
     pub session_id: String,
     pub title: String,
@@ -291,6 +363,43 @@ pub struct Post {
     pub pinned: bool,
     pub archived: bool,
     pub read: bool,
+}
+pub const CLIPBOARD_TYPE: &str = "Clipboard";
+pub(crate) const CLIPBOARD_LIMIT: usize = 64 * 1024;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct HerdrCopy {
+    pub socket: PathBuf,
+    pub pane_id: String,
+    pub terminal_id: Option<String>,
+    pub text: String,
+}
+
+impl Post {
+    pub(crate) fn item_targets(&self) -> impl Iterator<Item = &str> {
+        self.clipboard.iter().map(|_| CLIPBOARD_TYPE).chain(
+            self.resources
+                .iter()
+                .map(|resource| resource.target.as_str()),
+        )
+    }
+
+    pub(crate) fn matching_items<'a>(
+        &'a self,
+        query: &'a FeedQuery,
+    ) -> impl Iterator<Item = (usize, Option<&'a Resource>)> + 'a {
+        self.items().filter(|(_, resource)| {
+            query.matches_type(resource.map_or(CLIPBOARD_TYPE, Resource::file_type))
+        })
+    }
+
+    pub(crate) fn items(&self) -> impl Iterator<Item = (usize, Option<&Resource>)> {
+        self.clipboard
+            .is_some()
+            .then_some((0, None))
+            .into_iter()
+            .chain(self.resources.iter().map(Some).enumerate())
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Session {
@@ -315,6 +424,8 @@ pub struct Session {
     /// Latest observed agent state change or publication, never a poll/last-seen time.
     #[serde(default)]
     pub last_activity_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_posts: bool,
 }
 #[derive(Clone, Default, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(default)]
@@ -369,6 +480,15 @@ pub enum Retention {
     Days14,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ClipboardSync(pub bool);
+impl Default for ClipboardSync {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default)]
@@ -379,6 +499,8 @@ pub struct Snapshot {
     pub herdr_focused_session: Option<String>,
     #[serde(default)]
     pub retention: Retention,
+    #[serde(default)]
+    pub clipboard_sync: ClipboardSync,
     pub sequence: i64,
     pub posts: Vec<Post>,
     pub sessions: Vec<Session>,
@@ -386,11 +508,19 @@ pub struct Snapshot {
     pub unread: usize,
     pub connections: Vec<ConnectionStatus>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConnectionStatus {
     pub socket: String,
     pub connected: bool,
     pub message: String,
+    #[serde(default)]
+    pub last_sync_at: Option<i64>,
+    #[serde(default)]
+    pub last_event_at: Option<i64>,
+    #[serde(default)]
+    pub reconnect_count: u64,
+    #[serde(default)]
+    pub subscription_active: bool,
 }
 
 pub fn validate_post(title: &str, body: &str, resources: usize, readiness: &str) -> Result<()> {

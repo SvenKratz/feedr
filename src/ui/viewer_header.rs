@@ -379,6 +379,7 @@ mod tests {
     use crate::model::*;
     fn post() -> Post {
         Post {
+            clipboard: None,
             id: "header-test".into(),
             session_id: "session".into(),
             title: "A post title that should not crowd out the artifact".into(),

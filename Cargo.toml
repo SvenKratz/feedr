@@ -25,7 +25,8 @@ schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
+socket2 = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "sync", "time"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 libloading = "0.8"

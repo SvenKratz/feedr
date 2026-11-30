@@ -1,0 +1,113 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -49,6 +49,8 @@
+ mod remote;
+ mod render_prof;
+ mod render_signal;
++#[cfg(unix)]
++mod feedr_clipboard;
+ mod selection;
+ mod server;
+ mod session;
+--- a/src/client/shell/state.rs
++++ b/src/client/shell/state.rs
+@@ -246,7 +246,10 @@
+         boot_id: String,
+         request: Box<crate::api::schema::Request>,
+     },
+-    ClipboardWrite(Vec<u8>),
++    ClipboardWrite {
++        bytes: Vec<u8>,
++        pane_id: String,
++    },
+     OpenSafeWebUrl(String),
+     ActivateEndpoint {
+         endpoint_id: ClientEndpointId,
+--- a/src/client/shell/actions.rs
++++ b/src/client/shell/actions.rs
+@@ -635,13 +635,16 @@
+             }
+             PendingEndpointKind::SelectionCopy => {
+                 return match result {
+-                    Ok(crate::api::schema::ResponseResult::PaneSelection { text, .. })
++                    Ok(crate::api::schema::ResponseResult::PaneSelection { pane_id, text })
+                         if !text.is_empty() =>
+                     {
+                         let repaint = self.show_copy_feedback(std::time::Instant::now());
+                         (
+                             repaint,
+-                            vec![ClientShellAction::ClipboardWrite(text.into_bytes())],
++                            vec![ClientShellAction::ClipboardWrite {
++                                bytes: text.into_bytes(),
++                                pane_id,
++                            }],
+                         )
+                     }
+                     Ok(crate::api::schema::ResponseResult::PaneSelection { .. }) => {
+--- a/src/client/shell_runtime.rs
++++ b/src/client/shell_runtime.rs
+@@ -33,8 +33,12 @@
+                     repaint |= shell.cancel_endpoint_request(&request.id);
+                 }
+             }
+-            shell::ClientShellAction::ClipboardWrite(bytes) => {
++            shell::ClientShellAction::ClipboardWrite { bytes, pane_id: _pane_id } => {
+                 crate::selection::write_osc52_bytes(&bytes);
++                #[cfg(unix)]
++                if endpoints.active_id().is_local() {
++                    crate::feedr_clipboard::enqueue(crate::api::socket_path(), _pane_id, None, &bytes);
++                }
+             }
+             shell::ClientShellAction::ActivateEndpoint {
+                 endpoint_id,
+--- a/src/client/shell/tests/copy.rs
++++ b/src/client/shell/tests/copy.rs
+@@ -209,7 +209,7 @@
+     assert!(repaint);
+     assert!(matches!(
+         &actions[..],
+-        [ClientShellAction::ClipboardWrite(bytes)] if bytes == b"LIV"
++        [ClientShellAction::ClipboardWrite { bytes, .. }] if bytes == b"LIV"
+     ));
+     assert_eq!(
+         state
+@@ -344,7 +344,7 @@
+             text: "yIV".into(),
+         }),
+     );
+-    assert!(matches!(&actions[..], [ClientShellAction::ClipboardWrite(bytes)] if bytes == b"yIV"));
++    assert!(matches!(&actions[..], [ClientShellAction::ClipboardWrite { bytes, .. }] if bytes == b"yIV"));
+ }
+ 
+ #[test]
+--- a/src/client/shell/tests/input.rs
++++ b/src/client/shell/tests/input.rs
+@@ -647,7 +647,7 @@
+     );
+     assert!(matches!(
+         &clipboard[..],
+-        [ClientShellAction::ClipboardWrite(bytes)] if bytes == b"needle"
++        [ClientShellAction::ClipboardWrite { bytes, .. }] if bytes == b"needle"
+     ));
+ }
+ 
+--- a/src/client/shell/tests/mouse_selection.rs
++++ b/src/client/shell/tests/mouse_selection.rs
+@@ -409,7 +409,7 @@
+             );
+             let copied = word_row_reply(&mut state, &word_read_id(&actions), "bravo");
+             assert!(
+-                matches!(&copied[..], [ClientShellAction::ClipboardWrite(bytes)] if bytes == b"bravo")
++                matches!(&copied[..], [ClientShellAction::ClipboardWrite { bytes, .. }] if bytes == b"bravo")
+             );
+             assert!(state.tick_copy_feedback(state.selection_highlight_clear_deadline.unwrap()));
+             assert!(state.selection.is_none());
+@@ -576,7 +576,7 @@
+             "bravo charlie\ndelta echo foxtrot\ngolf hotel",
+         );
+         assert!(
+-            matches!(&copied[..], [ClientShellAction::ClipboardWrite(bytes)]
++            matches!(&copied[..], [ClientShellAction::ClipboardWrite { bytes, .. }]
+             if bytes == b"bravo charlie\ndelta echo foxtrot\ngolf hotel")
+         );
+     }

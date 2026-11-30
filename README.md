@@ -142,6 +142,12 @@ New log watches start at the current end; `--from-start` explicitly opts into re
 
 For a completed-message hook, pipe assistant text to `feedr discovery ingest --session SESSION_ID --source hook`. Existing harness configuration is never changed automatically. To customize exclusions/settling/source bindings, save `feedr discovery status`, edit its JSON, then run `feedr discovery configure --input config.json`; `sessions: null` means all sessions subject to exclusions, while `sessions: []` selects none.
 
+## Herdr clipboard
+
+With the [Herdr clipboard bridge](integrations/herdr/README.md), text you copy from a local Herdr pane appears as a **Clipboard** card in that pane's feed. Open the card for the original plain text and a **Copy text** action. Clipboard sync starts enabled with the bridge and works with mention discovery off. Turn it off under **feedr → Settings → Sync Herdr clipboard**.
+
+Feedr receives completed Herdr selections through its local socket. Copies in other applications and clipboard writes from programs running inside panes stay outside the feed. Text up to 64 KiB is saved as local feed history and follows your retention setting. Turning off sync stops new cards. Previously captured cards remain in your history and are omitted from agent MCP results.
+
 ## Publish from an agent
 
 ```sh
@@ -189,7 +195,9 @@ Agent guidance: [integrations/agents/INSTRUCTIONS.md](integrations/agents/INSTRU
 
 Agent → MCP/CLI → versioned Unix socket → local Rust service → SQLite → native egui desktop UI.
 
-The service subscribes to herdr lifecycle events and reads authoritative snapshots. It discovers `HERDR_SOCKET_PATH`, `~/.config/herdr/herdr.sock`, and named sockets under `~/.config/herdr/sessions/`. Add a nonstandard local socket with `feedr connect /absolute/path/herdr.sock`. A disconnected or older unsupported server is reported in the connection panel and `feedr doctor`.
+The service subscribes to herdr lifecycle events and verifies session state with a fresh snapshot about every two seconds. The snapshot check continues if the event connection stalls and Feedr retries the subscription in the background. **Herdr connections** and `feedr doctor` show when a server last synced. The desktop can still refresh session state while its resource index is catching up.
+
+Feedr discovers `HERDR_SOCKET_PATH`, `~/.config/herdr/herdr.sock`, and named sockets under `~/.config/herdr/sessions/`. Add a nonstandard local socket with `feedr connect /absolute/path/herdr.sock`.
 
 The broker starts automatically on the first CLI/MCP/GUI use and continues when windows close. It acknowledges posts after a SQLite transaction commits. Session-scoped idempotency keys make publication retries safe; expected revisions prevent conflicting updates. Files are live references, not archived copies. Missing or unmounted files stay in history and are hidden from the desktop feed by default; **View → Show unavailable files** includes them. Remote contexts cannot open a same-named local file. Herdr sessions without native IDs use terminal identity; a same-agent replacement inside the same terminal cannot always be distinguished until the harness reports a native session ID.
 

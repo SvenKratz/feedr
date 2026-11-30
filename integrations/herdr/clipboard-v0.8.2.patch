@@ -1,0 +1,83 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -89,6 +89,8 @@
+ mod remote;
+ mod render_prof;
+ mod render_signal;
++#[cfg(unix)]
++mod feedr_clipboard;
+ mod selection;
+ mod server;
+ mod session;
+--- a/src/app/state.rs
++++ b/src/app/state.rs
+@@ -1404,7 +1404,7 @@
+     pub request_client_config_reload: bool,
+     /// Set when UI interaction requested a clipboard write that must be
+     /// handled by the outer App/event loop instead of directly from AppState.
+-    pub request_clipboard_write: Option<Vec<u8>>,
++    pub request_clipboard_write: Option<(crate::layout::PaneId, Vec<u8>)>,
+     pub creating_new_tab: bool,
+     pub requested_new_tab_name: Option<String>,
+     pub pending_workspace_create_cwd: Option<std::path::PathBuf>,
+--- a/src/app/actions.rs
++++ b/src/app/actions.rs
+@@ -2216,7 +2216,7 @@
+         self.selection = Some(selection);
+         self.selection_autoscroll = None;
+         if let Some(text) = text {
+-            self.request_clipboard_write = Some(text.into_bytes());
++            self.request_clipboard_write = Some((pane_id, text.into_bytes()));
+             info!("copied double-clicked token to clipboard");
+         }
+         true
+@@ -2287,7 +2287,7 @@
+             .and_then(|rt| rt.extract_selection(&sel));
+         if let Some(text) = text {
+             if !text.is_empty() {
+-                self.request_clipboard_write = Some(text.into_bytes());
++                self.request_clipboard_write = Some((sel.pane_id, text.into_bytes()));
+                 info!("copied selection to clipboard");
+             }
+         }
+--- a/src/app/input/clipboard.rs
++++ b/src/app/input/clipboard.rs
+@@ -14,15 +14,34 @@
+ 
+ impl App {
+     pub(super) fn dispatch_pending_clipboard_write(&mut self) -> bool {
+-        let Some(content) = self.state.request_clipboard_write.take() else {
++        let Some((_pane_id, content)) = self.state.request_clipboard_write.take() else {
+             return false;
+         };
+-        if self
++        #[cfg(unix)]
++        let feedr_copy = self.find_pane(_pane_id).and_then(|(ws_idx, pane)| {
++            crate::feedr_clipboard::copy_text(&content)?;
++            Some((
++                self.public_pane_id(ws_idx, _pane_id)?,
++                pane.attached_terminal_id.to_string(),
++                content.clone(),
++            ))
++        });
++        match self
+             .event_tx
+             .try_send(crate::events::AppEvent::ClipboardWrite { content })
+-            .is_err()
+         {
+-            tracing::warn!("failed to queue clipboard write event");
++            Ok(()) => {
++                #[cfg(unix)]
++                if let Some((pane_id, terminal_id, bytes)) = feedr_copy {
++                    crate::feedr_clipboard::enqueue(
++                        crate::api::socket_path(),
++                        pane_id,
++                        Some(terminal_id),
++                        &bytes,
++                    );
++                }
++            }
++            Err(_) => tracing::warn!("failed to queue clipboard write event"),
+         }
+         true
+     }

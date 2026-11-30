@@ -1,6 +1,6 @@
 //! Resource surfaces are the primary click targets in the feed.
 use super::{Palette, Preview, age, load_preview, opens_in_sidebar, resource_text, type_filters};
-use crate::model::{Post, Resource, ResourceKind};
+use crate::model::{CLIPBOARD_TYPE, Post, Resource, ResourceKind};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::{
@@ -164,16 +164,18 @@ impl Artifacts {
         &mut self,
         ui: &mut egui::Ui,
         p: &Post,
-        r: &Resource,
+        resource: Option<&Resource>,
         index: usize,
         options: RowOptions,
     ) -> egui::Response {
         let colors = Palette::get(ui.ctx());
-        let inline = opens_in_sidebar(r);
+        let inline = resource.is_none_or(opens_in_sidebar);
+        let name = resource.map_or(CLIPBOARD_TYPE, |r| r.name.as_str());
+        let target = resource.map_or(CLIPBOARD_TYPE, |r| r.target.as_str());
         let (_, rect) = ui.allocate_space(Vec2::new(options.width.max(0.), ROW_HEIGHT));
         let response = ui.interact(
             rect,
-            ui.make_persistent_id(("open-artifact", &p.id, &r.target, index)),
+            ui.make_persistent_id(("open-artifact", &p.id, target, index)),
             Sense::click(),
         );
         #[cfg(test)]
@@ -184,10 +186,10 @@ impl Artifacts {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
                 ui.is_enabled(),
-                if inline {
-                    format!("Open {} in sidebar", r.name)
+                if let Some(r) = resource.filter(|_| !inline) {
+                    format!("Open {name} ({})", type_filters::label(r.file_type()))
                 } else {
-                    format!("Open {} ({})", r.name, type_filters::label(r.file_type()))
+                    format!("Open {name} in sidebar")
                 },
             )
         });
@@ -212,12 +214,25 @@ impl Artifacts {
             } else {
                 format!("{} · ", p.readiness)
             };
-            let mut caption = resource_caption(
-                ui,
-                r,
-                (caption_width - resource_text::width(ui, &readiness, 11.)).max(0.),
-            );
-            if inline {
+            let mut caption = match resource {
+                Some(r) => resource_caption(
+                    ui,
+                    r,
+                    (caption_width - resource_text::width(ui, &readiness, 11.)).max(0.),
+                ),
+                None => p
+                    .clipboard
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim_start()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(180)
+                    .collect(),
+            };
+            if let Some(r) = resource.filter(|_| inline) {
                 let entry = self.entry(ui, p, r);
                 match &entry.content {
                     Content::Image(texture) => {
@@ -251,15 +266,17 @@ impl Artifacts {
                         problem = Some(message.clone());
                     }
                 }
-            } else {
+            } else if let Some(r) = resource {
                 icon(&painter, icon_rect, r, colors.accent);
+            } else {
+                clipboard_icon(&painter, icon_rect, colors.accent);
             }
             caption = format!("{readiness}{caption}");
             let name_width = (rect.right() - left - 86.).max(0.);
-            let name = if r.kind == ResourceKind::Url {
-                r.name.clone()
+            let name = if resource.is_some_and(|r| r.kind != ResourceKind::Url) {
+                resource_text::tail(ui, name, 13., name_width)
             } else {
-                resource_text::tail(ui, &r.name, 13., name_width)
+                name.to_owned()
             };
             paint_line(
                 ui,
@@ -330,7 +347,7 @@ impl Artifacts {
             p.title,
             p.context.label,
             p.context.agent,
-            r.target,
+            resource.map_or("Copied from a Herdr pane", |r| r.target.as_str()),
             if inline {
                 "Click to open in Feedr's sidebar"
             } else {
@@ -361,6 +378,24 @@ impl Artifacts {
         response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(tooltip)
+    }
+}
+
+fn clipboard_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.4_f32, color);
+    let page = Rect::from_center_size(rect.center() + Vec2::new(0., 1.), Vec2::new(14., 16.));
+    painter.rect_stroke(page, 2., stroke, egui::StrokeKind::Inside);
+    let clip = Rect::from_center_size(page.center_top() + Vec2::new(0., 1.), Vec2::new(7., 4.));
+    painter.rect(
+        clip,
+        1.,
+        Palette::get(painter.ctx()).panel,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    for y in [0., 3.5] {
+        let left = Pos2::new(page.left() + 4., page.center().y + y);
+        painter.line_segment([left, left + Vec2::new(6., 0.)], stroke);
     }
 }
 

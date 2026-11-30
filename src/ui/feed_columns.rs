@@ -24,11 +24,7 @@ impl Target {
                 .iter()
                 .find(|s| &s.id == id)
                 .map(|s| {
-                    let agent = match super::session_list::agent(s).to_lowercase().as_str() {
-                        "claude" => "Claude",
-                        "codex" => "Codex",
-                        _ => super::session_list::agent(s),
-                    };
+                    let agent = crate::model::agent_display(super::session_list::agent(s), true);
                     let label = super::ellipsize(
                         super::session_list::name(s),
                         max_chars.saturating_sub(agent.chars().count() + 3).max(3),

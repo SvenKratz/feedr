@@ -7,6 +7,7 @@ use crate::{
     broker::{Paths, bounded_line},
     store::Store,
 };
+use std::{fs, path::Path};
 use std::{
     io::Write,
     os::unix::net::{UnixListener, UnixStream},
@@ -16,6 +17,7 @@ use std::{
 
 struct Source {
     store: Store,
+    fail_batch: bool,
     fail_snapshot: bool,
     fail_wait: bool,
     silent: bool,
@@ -49,6 +51,7 @@ impl Live {
         let source = Arc::new((
             Mutex::new(Source {
                 store: Store::open(&root.path().join("feed.sqlite")).unwrap(),
+                fail_batch: false,
                 fail_snapshot: false,
                 fail_wait: false,
                 silent: false,
@@ -78,6 +81,9 @@ impl Live {
                       let mut state = shared.0.lock().unwrap();
                       (|| {
                         match request["method"].as_str().unwrap() {
+                            "desktop.snapshot" if state.fail_batch => {
+                                anyhow::bail!("Waiting for the feed index to catch up");
+                            }
                             "desktop.snapshot" => anyhow::bail!("Unknown method desktop.snapshot"),
                             "snapshot" => {
                                 state.snapshot_reads += 1;
@@ -552,6 +558,36 @@ fn failed_snapshots_and_waits_recover_without_filter_clicks() {
 }
 
 #[test]
+fn session_watchdog_keeps_metadata_current_while_the_feed_index_is_unavailable() {
+    let mut live = Live::new();
+    live.change(|source| source.fail_batch = true);
+    live.start();
+    live.until(|app| app.feed_error.is_some());
+
+    let claude = live.publish("claude.png", "claude-session");
+    let codex = live.publish("codex.png", "codex-session");
+    live.until(|app| {
+        app.feed_error.is_some()
+            && [&claude.session_id, &codex.session_id]
+                .into_iter()
+                .all(|id| {
+                    app.snapshot
+                        .sessions
+                        .iter()
+                        .any(|session| &session.id == id)
+                })
+    });
+    assert!(!contains(&live.app, &FeedTarget::All, &claude.id));
+
+    live.change(|source| source.fail_batch = false);
+    live.until(|app| {
+        app.feed_error.is_none()
+            && contains(app, &FeedTarget::All, &claude.id)
+            && contains(app, &FeedTarget::All, &codex.id)
+    });
+}
+
+#[test]
 fn publication_between_column_queries_uses_the_earliest_snapshot_cursor() {
     let mut live = Live::new();
     let old = live.publish("old.png", "agent");
@@ -650,13 +686,14 @@ fn sidebar_reloads_an_atomically_replaced_image_with_preserved_modification_time
     let ctx = egui::Context::default();
     app.prepare_preview(&ctx, &post, resource);
     let first = app
+        .viewer
         .preview_rx
         .take()
         .unwrap()
         .recv_timeout(Duration::from_secs(3))
         .unwrap();
     assert!(matches!(first, Preview::Image(ref image) if image.size == [8, 8]));
-    let key = app.preview_key.clone();
+    let key = app.viewer.preview_key.clone();
     let replacement = root.path().join("replacement.png");
     image::RgbaImage::new(16, 8).save(&replacement).unwrap();
     fs::File::options()
@@ -667,8 +704,9 @@ fn sidebar_reloads_an_atomically_replaced_image_with_preserved_modification_time
         .unwrap();
     fs::rename(replacement, path).unwrap();
     app.prepare_preview(&ctx, &post, resource);
-    assert_ne!(app.preview_key, key);
+    assert_ne!(app.viewer.preview_key, key);
     let second = app
+        .viewer
         .preview_rx
         .take()
         .unwrap()

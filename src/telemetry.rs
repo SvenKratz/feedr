@@ -1,7 +1,11 @@
 //! Anonymous statistics sent to PostHog; see TELEMETRY.md. Each installation is counted once by default;
 //! daily activity and usage counts are opt-in. Nothing is sent by builds without a project token, after
 //! the user opts out, or while DO_NOT_TRACK or FEEDR_TELEMETRY=0 is set.
-use crate::{agent_setup::write_private, discovery::FileType, model::Post};
+use crate::{
+    agent_setup::write_private,
+    discovery::FileType,
+    model::{Post, agent_key, unix_seconds},
+};
 use anyhow::{Result, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -12,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 pub const DETAILS_URL: &str = "https://github.com/SvenKratz/feedr/blob/main/TELEMETRY.md";
@@ -155,7 +159,7 @@ pub fn set_enabled(data: &Path, enabled: bool) -> Result<()> {
             ..State::default()
         };
     } else if state.install_id.is_none() {
-        install(&mut state, unix_now());
+        install(&mut state, unix_seconds());
     }
     save(&dir(data).join("state.json"), &state)?;
     save(&dir(data).join("consent.json"), &Consent { enabled })
@@ -179,11 +183,11 @@ pub fn status(data: &Path) -> Value {
     let sending = decided != Some(false)
         && blocked.is_none()
         && endpoint.as_ref().is_some_and(|e| !e.dry_run);
-    let today = state.day == (unix_now() / DAY) as i64;
+    let today = state.day == (unix_seconds() / DAY) as i64;
     let example = event(
         "feedr_active",
         id.as_deref().unwrap_or("random-install-id"),
-        unix_now(),
+        unix_seconds(),
         Map::new(),
     );
     json!({
@@ -226,7 +230,7 @@ pub fn start(data: &Path, app: bool) {
     thread::spawn(|| {
         loop {
             if let Some(recorder) = RECORDER.get() {
-                let _ = recorder.tick(unix_now(), true);
+                let _ = recorder.tick(unix_seconds(), true);
             }
             thread::sleep(INTERVAL);
         }
@@ -237,7 +241,7 @@ pub fn wake() {
     if RECORDER.get().is_some() {
         thread::spawn(|| {
             if let Some(recorder) = RECORDER.get() {
-                let _ = recorder.tick(unix_now(), true);
+                let _ = recorder.tick(unix_seconds(), true);
             }
         });
     }
@@ -245,7 +249,7 @@ pub fn wake() {
 /// Saves pending counts without network access, e.g. when the window closes.
 pub fn persist() {
     if let Some(recorder) = RECORDER.get() {
-        let _ = recorder.tick(unix_now(), false);
+        let _ = recorder.tick(unix_seconds(), false);
     }
 }
 /// Counts a fixed, content-free action name for today's usage summary.
@@ -260,13 +264,10 @@ pub fn record_post(post: &Post) {
         return;
     };
     recorder.count("posts");
-    let agent = post.context.agent.to_ascii_lowercase();
-    recorder.count(if agent.contains("claude") {
-        "posts_from_claude"
-    } else if agent.contains("codex") {
-        "posts_from_codex"
-    } else {
-        "posts_from_other"
+    recorder.count(match agent_key(&post.context.agent).as_str() {
+        "claude" => "posts_from_claude",
+        "codex" => "posts_from_codex",
+        _ => "posts_from_other",
     });
     for resource in &post.resources {
         recorder.count(&format!("resources_{}", FileType::of(resource).key()));
@@ -400,12 +401,6 @@ fn channel() -> &'static str {
     } else {
         "portable"
     }
-}
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 /// RFC 3339 UTC time using Howard Hinnant's civil-from-days conversion.
 fn timestamp(secs: u64) -> String {

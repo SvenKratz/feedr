@@ -384,6 +384,7 @@ fn resources_keep_remote_identity_and_do_not_expand_remote_home() {
         .is_err()
     );
     let p = Post {
+        clipboard: None,
         discovery: None,
         id: new_id(),
         session_id: new_id(),
@@ -844,5 +845,84 @@ fn type_filtering_and_pagination_return_accurate_counts() {
             .unwrap()
             .total,
         0
+    );
+}
+
+#[test]
+fn offline_herdr_publication_reconciles_with_its_producing_pane() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db");
+    let mut store = Store::open(&db).unwrap();
+    let socket = "/synthetic/herdr.sock";
+    let mut input = post(dir.path());
+    let context = input.context.as_mut().unwrap();
+    context.herdr_socket = Some(socket.into());
+    context.pane_id = Some("w1:p1".into());
+    context.agent = "Codex".into();
+    context.native_session_id = Some("native-a".into());
+
+    let pending = store.post(input.clone()).unwrap();
+    drop(store);
+    let mut store = Store::open(&db).unwrap();
+    assert_eq!(store.post(input.clone()).unwrap().id, pending.id);
+    let mut incoming = snapshot(None, "term1");
+    incoming["panes"][0]["pane_id"] = json!("w1:p1");
+    let reconciled = sessions_from_snapshot(socket, &incoming, &store.sessions().unwrap());
+    assert_eq!(reconciled[0].id, pending.session_id);
+    assert_eq!(
+        reconciled[0].context.native_session_id.as_deref(),
+        Some("native-a")
+    );
+    store.reconcile(socket, reconciled).unwrap();
+    assert_eq!(store.post(input).unwrap().id, pending.id);
+}
+
+#[test]
+fn native_id_adopts_known_pane_and_standalone_agent_survives_cwd_changes() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("db")).unwrap();
+    let socket = "/synthetic/herdr.sock";
+    let incoming = sessions_from_snapshot(socket, &snapshot(None, "term1"), &[]);
+    let mut pane = post(dir.path());
+    pane.context = Some(Context {
+        cwd: dir.path().display().to_string(),
+        native_session_id: Some("first".into()),
+        ..incoming[0].context.clone()
+    });
+    store.reconcile(socket, incoming.clone()).unwrap();
+    let saved = store.post(pane.clone()).unwrap();
+    assert_eq!(saved.session_id, incoming[0].id);
+    assert_eq!(
+        store.sessions().unwrap()[0]
+            .context
+            .native_session_id
+            .as_deref(),
+        Some("first")
+    );
+    pane.context.as_mut().unwrap().native_session_id = Some("second".into());
+    assert_ne!(store.post(pane).unwrap().session_id, saved.session_id);
+
+    let mut standalone = post(dir.path());
+    let context = standalone.context.as_mut().unwrap();
+    context.agent = "Claude Code".into();
+    context.native_session_id = Some("standalone".into());
+    let old = store.post(standalone.clone()).unwrap();
+    let context = standalone.context.as_mut().unwrap();
+    context.agent = "CLAUDE".into();
+    context.cwd = dir.path().join("sub").display().to_string();
+    standalone.idempotency_key = Some("second-post".into());
+    assert_eq!(store.post(standalone).unwrap().session_id, old.session_id);
+    let filtered = store
+        .snapshot(&FeedQuery {
+            kind: Some("Video".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(filtered.posts.is_empty());
+    assert!(
+        filtered
+            .sessions
+            .iter()
+            .any(|session| session.id == old.session_id && session.has_posts)
     );
 }

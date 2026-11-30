@@ -1,8 +1,16 @@
 //! Independent, persisted resource-type toggles; no selection means All.
-use crate::model::FeedQuery;
+use crate::model::{CLIPBOARD_TYPE, FeedQuery};
 
-pub(super) const TYPES: [&str; 8] = [
-    "Markdown", "Image", "PDF", "Video", "Audio", "Web", "Folder", "File",
+pub(super) const TYPES: [&str; 9] = [
+    "Markdown",
+    "Image",
+    "PDF",
+    "Video",
+    "Audio",
+    "Web",
+    "Folder",
+    "File",
+    CLIPBOARD_TYPE,
 ];
 const STORAGE_KEY: &str = "feedr.resource_types";
 

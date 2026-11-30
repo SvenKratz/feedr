@@ -1,6 +1,6 @@
 //! Match herdr's native workspace order and status/transition priority.
 use super::{Palette, session_color::SessionColor};
-use crate::model::Session;
+use crate::model::{AgeFormat, Session, agent_display, relative_age};
 use eframe::egui::{self, RichText};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -74,20 +74,14 @@ pub(super) fn agent(session: &Session) -> &str {
         .display_agent
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&session.context.agent)
+        .unwrap_or_else(|| agent_display(&session.context.agent, false))
 }
 
 pub(super) fn recency(timestamp: Option<i64>, current: i64) -> String {
     let Some(timestamp) = timestamp.filter(|t| *t > 0) else {
         return "—".into();
     };
-    let minutes = current.saturating_sub(timestamp).max(0) / 60_000;
-    match minutes {
-        0 => "now".into(),
-        1..60 => format!("{minutes} min ago"),
-        60..1440 => format!("{}h ago", minutes / 60),
-        _ => format!("{}d ago", minutes / 1440),
-    }
+    relative_age(timestamp, current, AgeFormat::Sidebar)
 }
 
 pub(super) const ROW_HEIGHT: f32 = 36.;
@@ -300,6 +294,10 @@ pub(super) fn sort(sessions: &mut [Session], view: View) {
     });
 }
 
+pub(super) fn visible(session: &Session) -> bool {
+    session.has_posts || (session.online && session.context.agent != "Shell")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,7 +322,17 @@ mod tests {
             display_name: None,
             display_agent: None,
             last_activity_at: None,
+            has_posts: false,
         }
+    }
+
+    #[test]
+    fn offline_posted_sessions_are_visible_without_any_loaded_columns() {
+        let mut saved = session("saved", "done", 1, 0, 0);
+        saved.online = false;
+        assert!(!visible(&saved));
+        saved.has_posts = true;
+        assert!(visible(&saved));
     }
 
     #[test]

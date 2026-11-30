@@ -1,6 +1,6 @@
 use super::{Config, Input, LogSource, log_messages};
 use crate::{
-    broker::Shared,
+    broker::{Shared, publish},
     herdr,
     model::{Post, Session},
 };
@@ -12,6 +12,10 @@ use std::{
     fs,
     io::{Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -90,25 +94,26 @@ pub(crate) fn read_log(source: &LogSource, previous: &Cursor) -> Result<(Vec<Str
     Ok((messages, cursor))
 }
 
-pub fn start(shared: Shared) {
+pub(crate) fn start(shared: Shared, stopping: Arc<AtomicBool>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut seen = HashMap::<String, String>::new();
         let mut stable = HashMap::<String, (u64, Option<SystemTime>, Instant)>::new();
         let mut retries = HashMap::<String, u8>::new();
-        loop {
+        while !stopping.load(Ordering::Acquire) {
             let errors = tick(&shared, &mut seen, &mut stable, &mut retries)
                 .err()
                 .map(|error| format!("{error:#}"));
-            if let Ok(mut state) = shared.0.lock()
-                && state.discovery_error != errors
+            if let Ok(state) = shared.writer.lock()
+                && let Ok(mut live) = shared.live.write()
+                && live.discovery_error != errors
             {
-                state.discovery_error = errors;
+                live.discovery_error = errors;
                 let _ = state.store.touch();
-                shared.1.notify_all();
+                publish(&shared, &state);
             }
-            thread::sleep(Duration::from_secs(2));
+            thread::park_timeout(Duration::from_secs(2));
         }
-    });
+    })
 }
 fn tick(
     shared: &Shared,
@@ -118,7 +123,7 @@ fn tick(
 ) -> Result<()> {
     let (config, sessions, pending) = {
         let state = shared
-            .0
+            .writer
             .lock()
             .map_err(|_| anyhow::anyhow!("Discovery lock failed"))?;
         (
@@ -161,7 +166,7 @@ fn tick(
                 }
                 retries.remove(&session.id);
                 let mut state = shared
-                    .0
+                    .writer
                     .lock()
                     .map_err(|_| anyhow::anyhow!("Discovery lock failed"))?;
                 let current = state
@@ -184,7 +189,7 @@ fn tick(
                         source: "herdr pane".into(),
                     })?;
                     seen.insert(session.id.clone(), hash);
-                    shared.1.notify_all();
+                    publish(shared, &state);
                 }
             }
             Err(error) => record_error(session, &error, retries, &mut errors),
@@ -247,14 +252,14 @@ fn record_error(
 fn scan_log(shared: &Shared, source: &LogSource) -> Result<()> {
     let key = cursor_key(source);
     let cursor = shared
-        .0
+        .writer
         .lock()
         .map_err(|_| anyhow::anyhow!("Discovery lock failed"))?
         .store
         .setting::<Cursor>(&key)?;
     let (messages, cursor) = read_log(source, &cursor)?;
     let mut state = shared
-        .0
+        .writer
         .lock()
         .map_err(|_| anyhow::anyhow!("Discovery lock failed"))?;
     let current = state.store.discovery_config()?;
@@ -274,7 +279,7 @@ fn scan_log(shared: &Shared, source: &LogSource) -> Result<()> {
         })?;
     }
     state.store.set_setting(&key, &cursor)?;
-    shared.1.notify_all();
+    publish(shared, &state);
     Ok(())
 }
 fn settle(
@@ -307,13 +312,12 @@ fn settle(
         *entry = (stamp.0, stamp.1, Instant::now());
     }
     if entry.2.elapsed() >= Duration::from_millis(config.settle_ms) {
-        shared
-            .0
+        let mut state = shared
+            .writer
             .lock()
-            .map_err(|_| anyhow::anyhow!("Discovery lock failed"))?
-            .store
-            .settle_mention(&post.id)?;
-        shared.1.notify_all();
+            .map_err(|_| anyhow::anyhow!("Discovery lock failed"))?;
+        state.store.settle_mention(&post.id)?;
+        publish(shared, &state);
         stable.remove(&post.id);
     }
     Ok(())
@@ -366,11 +370,8 @@ mod tests {
     }
     #[test]
     fn pane_reads_are_visible_only_and_replacements_cannot_inherit_mentions() {
-        use crate::{broker::State, herdr::sessions_from_snapshot, store::Store};
-        use std::{
-            os::unix::net::UnixListener,
-            sync::{Arc, Condvar, Mutex},
-        };
+        use crate::{broker::SharedState, herdr::sessions_from_snapshot, store::Store};
+        use std::os::unix::net::UnixListener;
         let dir = tempfile::Builder::new()
             .prefix("fdr-")
             .tempdir_in("/tmp")
@@ -392,17 +393,13 @@ mod tests {
                 ..Config::default()
             })
             .unwrap();
-        let shared = Arc::new((
-            Mutex::new(State {
-                store,
-                connections: HashMap::new(),
-                herdr_focus: None,
-                discovery_error: None,
-                desktop: Default::default(),
-            }),
-            Condvar::new(),
-        ));
+        let shared = SharedState::new(store).unwrap();
+        let actor_state = shared.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let actor_stop = stop.clone();
+        let server_stop = stop.clone();
         let server = thread::spawn(move || {
+            listener.set_nonblocking(false).unwrap();
             let (mut stream, _) = listener.accept().unwrap();
             let request: serde_json::Value = serde_json::from_str(
                 &crate::broker::bounded_line(stream.try_clone().unwrap()).unwrap(),
@@ -414,20 +411,52 @@ mod tests {
             assert!(request["params"].get("lines").is_none());
             assert_eq!(request["params"]["strip_ansi"], true);
             writeln!(stream,"{}",serde_json::json!({"result":{"read":{"text":"New occupant says ./replacement-report.pdf"}}})).unwrap();
-            let (mut stream, _) = listener.accept().unwrap();
+            let actor = thread::spawn(move || {
+                herdr::watch(
+                    &actor_state,
+                    &crate::model::canonical_socket(&socket),
+                    &actor_stop,
+                )
+            });
+            let (mut events, _) = listener.accept().unwrap();
             let request: serde_json::Value = serde_json::from_str(
-                &crate::broker::bounded_line(stream.try_clone().unwrap()).unwrap(),
+                &crate::broker::bounded_line(events.try_clone().unwrap()).unwrap(),
             )
             .unwrap();
-            assert_eq!(request["method"], "session.snapshot");
-            let mut replacement = initial;
-            replacement["panes"][0]["agent_session"]["value"] = "replacement-agent".into();
+            assert_eq!(request["method"], "events.subscribe");
             writeln!(
-                stream,
+                events,
                 "{}",
-                serde_json::json!({"result":{"snapshot":replacement}})
+                serde_json::json!({"result":{"type":"subscription_started"}})
             )
             .unwrap();
+            // The pending discovery request can arrive during the first
+            // watchdog snapshot. Keep responding until discovery finishes.
+            listener.set_nonblocking(true).unwrap();
+            while !server_stop.load(Ordering::Acquire) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                };
+                let request: serde_json::Value = serde_json::from_str(
+                    &crate::broker::bounded_line(stream.try_clone().unwrap()).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(request["method"], "session.snapshot");
+                let mut replacement = initial.clone();
+                replacement["panes"][0]["agent_session"]["value"] = "replacement-agent".into();
+                writeln!(
+                    stream,
+                    "{}",
+                    serde_json::json!({"result":{"snapshot":replacement}})
+                )
+                .unwrap();
+            }
+            actor.join().unwrap();
         });
         tick(
             &shared,
@@ -436,8 +465,9 @@ mod tests {
             &mut HashMap::new(),
         )
         .unwrap();
+        stop.store(true, Ordering::Release);
         server.join().unwrap();
-        let state = shared.0.lock().unwrap();
+        let state = shared.writer.lock().unwrap();
         assert_eq!(
             state
                 .store

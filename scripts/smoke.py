@@ -7,10 +7,12 @@ import pathlib
 import selectors
 import signal
 import socket
+import socketserver
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 binary = str(pathlib.Path(sys.argv[1]).resolve())
@@ -83,7 +85,11 @@ with tempfile.TemporaryDirectory(prefix="feedr-smoke-") as root:
         assert cli("get", one["id"])["pinned"]
         assert cli("post", "--title", "Smoke report", "--idempotency-key", "smoke-report", str(artifact))["id"] == one["id"]
 
-        mcp = subprocess.Popen(base + ["mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, env=env, bufsize=1)
+        herdr_socket = str(pathlib.Path(root, "herdr.sock").resolve())
+        mcp_env = {**env, "HERDR_SOCKET_PATH": herdr_socket, "HERDR_PANE_ID": "w:p",
+                   "HERDR_WORKSPACE_ID": "w", "HERDR_TAB_ID": "w:t", "FEEDR_AGENT": "Codex",
+                   "CODEX_THREAD_ID": "synthetic-codex"}
+        mcp = subprocess.Popen(base + ["mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, env=mcp_env, bufsize=1)
         children.append(mcp)
         selector = selectors.DefaultSelector()
         selector.register(mcp.stdout, selectors.EVENT_READ)
@@ -111,10 +117,12 @@ with tempfile.TemporaryDirectory(prefix="feedr-smoke-") as root:
         tools = rpc({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
         assert {t["name"] for t in tools["tools"]} == {"feedr_post","feedr_update","feedr_get","feedr_list","feedr_sessions"}
         assert next(t for t in tools["tools"] if t["name"] == "feedr_list")["annotations"]["readOnlyHint"]
-        result = rpc({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"feedr_post","arguments":{"title":"MCP result","resources":[{"uri":str(artifact)}],"idempotency_key":"mcp-result"}}})
+        result = rpc({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"feedr_post","arguments":{"title":"MCP result","resources":[{"uri":str(artifact)}],"idempotency_key":"mcp-result","context":{"cwd":root,"agent":"Codex"}}}})
         assert not result.get("isError",False), result
         posted = json.loads(result["content"][0]["text"])
         assert cli("get",posted["id"])["title"] == "MCP result"
+        assert posted["context"]["pane_id"] == "w:p"
+        assert posted["context"]["native_session_id"] == "synthetic-codex"
         listed = rpc({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"feedr_list","arguments":{"search":"MCP result"}}})
         assert json.loads(listed["content"][0]["text"])["total"] == 1
         bad = rpc({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"feedr_update","arguments":{"id":posted["id"],"expected_revision":99,"body":"conflict"}}})
@@ -311,6 +319,79 @@ with tempfile.TemporaryDirectory(prefix="feedr-smoke-") as root:
         print("PASS: retention is opt-in, persists, prunes at startup and preserves pinned cards and files")
         print("PASS: live MCP image notifications, catchall/session filters, late attachments, removal/recreation, watched image readiness and restart")
         print("PASS: opt-in discovery, durable deduplication/dismissal, session binding and partial JSONL tailing")
+        # The existing MCP process starts the broker again on its next call.
+        assert cli("stop")["stopping"]
+        broker.wait(timeout=8)
+        try:
+            listed = rpc({"jsonrpc":"2.0","id":80,"method":"tools/call","params":{"name":"feedr_get","arguments":{"id":posted["id"]}}})
+            assert not listed.get("isError"), listed
+            assert json.loads(listed["content"][0]["text"])["id"] == posted["id"]
+            assert cli("doctor")["broker"]["pid"] != broker.pid
+        finally:
+            cli("stop")
+            deadline = time.monotonic() + 8
+            while pathlib.Path(root, "feedr.sock").exists():
+                assert time.monotonic() < deadline, "Detached broker did not finish shutdown"
+                time.sleep(0.05)
+
+        broker = launch_broker()
+        # Register an unconfigured Herdr socket through a client post. The
+        # first post already exists and should keep its ID when Herdr appears.
+        original_session = posted["session_id"]
+        agent_status = ["working"]
+
+        class Herdr(socketserver.StreamRequestHandler):
+            def handle(self):
+                command = json.loads(self.rfile.readline())
+                if command["method"] == "events.subscribe":
+                    value = {"result":{"type":"subscription_started"}}
+                else:
+                    assert command["method"] == "session.snapshot"
+                    value = {"result":{"snapshot":{"version":"0.9.5","protocol":22,
+                             "panes":[{"pane_id":"w:p","workspace_id":"w","terminal_id":"synthetic-terminal",
+                                       "agent":"codex","agent_status":agent_status[0]}]}}}
+                self.wfile.write((json.dumps(value) + "\n").encode())
+
+        with socketserver.ThreadingUnixStreamServer(herdr_socket, Herdr) as server:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                with socket.socket(socket.AF_UNIX) as stream:
+                    stream.settimeout(8)
+                    stream.connect(root + "/feedr.sock")
+                    stream.sendall(b'{"version":1,"method":"desktop.subscribe","params":{}}\n')
+                    with stream.makefile() as notifications:
+                        start = json.loads(notifications.readline())["result"]
+                        retried = rpc({"jsonrpc":"2.0","id":81,"method":"tools/call","params":{
+                            "name":"feedr_post","arguments":{"title":"Connected test result",
+                            "context":{"cwd":root,"agent":"Codex"},"resources":[{"uri":str(artifact)}]}
+                        }})
+                        assert not retried.get("isError"), retried
+                        assert json.loads(retried["content"][0]["text"])["session_id"] == original_session
+                        while True:
+                            changed = json.loads(notifications.readline())["result"]
+                            if changed["sequence"] > start["sequence"]:
+                                break
+                for expected in ("working", "done"):
+                    agent_status[0] = expected
+                    deadline = time.monotonic() + 8
+                    while True:
+                        candidate = next(s for s in cli("sessions") if s["id"] == original_session)
+                        if candidate["online"] and candidate["status"] == expected:
+                            break
+                        assert time.monotonic() < deadline, candidate
+                        time.sleep(0.1)
+                assert candidate["has_posts"]
+                assert candidate["context"]["native_session_id"] == "synthetic-codex"
+            finally:
+                server.shutdown()
+                worker.join()
+        pathlib.Path(herdr_socket).unlink()
+        deadline = time.monotonic() + 10
+        while any(c["socket"] == herdr_socket for c in cli("doctor")["herdr"]):
+            assert time.monotonic() < deadline, "Removed dynamic socket was not retired"
+            time.sleep(0.2)
+        print("PASS: MCP broker recovery, partial inherited context, push notifications and dynamic Herdr socket retirement")
         print("PASS: graceful service shutdown preserves acknowledged posts across restart")
         print("PASS: concurrent CLI posts, deduplication, revision conflicts, restart recovery, MCP handshake and tool calls")
     finally:

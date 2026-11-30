@@ -10,7 +10,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const CHECK_INTERVAL: u64 = 6 * 60 * 60;
@@ -91,7 +91,7 @@ impl Updates {
             return;
         }
         self.phase = Phase::Checking;
-        self.next_check = now() + CHECK_INTERVAL;
+        self.next_check = crate::model::unix_seconds() + CHECK_INTERVAL;
         let (tx, rx) = mpsc::channel();
         self.events = Some(rx);
         let ctx = ctx.clone();
@@ -200,7 +200,7 @@ impl Updates {
                 Event::Launched(Ok(())) => return true,
                 Event::Checked(Err(e)) | Event::Prepared(Err(e)) | Event::Launched(Err(e)) => {
                     self.phase = Phase::Error(e);
-                    self.next_check = now() + 60 * 60;
+                    self.next_check = crate::model::unix_seconds() + 60 * 60;
                 }
             }
         }
@@ -211,7 +211,7 @@ impl Updates {
         if matches!(self.phase, Phase::Ready(_, Some(_))) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if self.automatic && now() >= self.next_check && !self.busy() {
+        if self.automatic && crate::model::unix_seconds() >= self.next_check && !self.busy() {
             self.check(ctx);
         }
         false
@@ -479,10 +479,4 @@ impl Drop for Updates {
             plan.discard();
         }
     }
-}
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
